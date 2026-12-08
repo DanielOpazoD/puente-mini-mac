@@ -124,14 +124,19 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
     expect(await (await call('exams?rut=' + rut)).json()).toEqual({ ok: true, rut, data: [] });
   });
 
-  test('distingue una respuesta vacía de una tabla vacía con metadatos operativos', async () => {
+  test('distingue una respuesta sin cuerpo de una tabla de Exalab sin folios', async () => {
     const info = jest.spyOn(logger, 'info').mockReturnValue(logger);
-    for (const [body, shape] of [['', 'vacio'], [emptyList, 'tabla_sin_filas']]) {
-      portal.mockImplementation(url => url === BASE + CONSULT ? upstream(body) : defaultReply(url));
-      expect(await (await call('exams?rut=' + rut)).json()).toEqual({ ok: true, rut, data: [] });
-      expect(info).toHaveBeenLastCalledWith(
-        `Exalab consulta.php http=200 bytes=${Buffer.byteLength(body)} resultado=${shape}`);
-    }
+    portal.mockImplementation(url => url === BASE + CONSULT ? upstream('') : defaultReply(url));
+    const unknown = await call('exams?rut=' + rut);
+    expect(unknown.status).toBe(502);
+    expect(await unknown.json()).toMatchObject({ ok: false, code: 'EXALAB_EMPTY_RESPONSE' });
+    expect(info).toHaveBeenLastCalledWith('Exalab consulta.php http=200 bytes=0 resultado=vacio');
+    portal.mockImplementation(url => url === BASE + CONSULT ? upstream(emptyList) : defaultReply(url));
+    const empty = await call('exams?rut=' + rut);
+    expect(empty.status).toBe(200);
+    expect(await empty.json()).toEqual({ ok: true, rut, data: [] });
+    expect(info).toHaveBeenLastCalledWith(
+      `Exalab consulta.php http=200 bytes=${Buffer.byteLength(emptyList)} resultado=tabla_sin_filas`);
   });
 
   test.each([[302, ''], [200, '<a href="pantallassmo.php">Acceso</a>'], [200, '<h1>Clave&Uacute;nica</h1>']])(

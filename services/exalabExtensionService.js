@@ -69,12 +69,16 @@ class ExalabExtensionService {
     return this.withSession(async transport => {
       const reply = await this.request(transport, CONSULT, { rut });
       const html = authenticatedHtml(reply);
+      if (!html.trim()) {
+        logPortalReply('consulta.php', reply, 'vacio');
+        throw new ExalabError('EXALAB_EMPTY_RESPONSE',
+          'Exalab devolvió una respuesta vacía. Verifica ese caso en el portal de Exalab.');
+      }
       const rows = await this.html.list(html, rut);
       const data = rows.map(({ id, date, time, laboratory, exams, source }) => ({
         id, rut, date, time, laboratory, exams, source: validateBridgeSource(source, id),
       }));
-      const outcome = rows.length ? 'tabla_con_filas' : html.trim() ? 'tabla_sin_filas' : 'vacio';
-      logPortalReply('consulta.php', reply, outcome);
+      logPortalReply('consulta.php', reply, rows.length ? 'tabla_con_filas' : 'tabla_sin_filas');
       return { ok: true, rut, data };
     });
   }
