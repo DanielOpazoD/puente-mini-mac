@@ -1,4 +1,4 @@
-const { ExalabError, changed, validateSource } = require('./exalabHtml');
+const { BASE, ExalabError, changed, validateSource } = require('./exalabHtml');
 
 const INDEX = 'index.php';
 const CONSULT = 'controlador/consulta.php';
@@ -6,6 +6,7 @@ const WINDOW = 'controlador/ventana.php';
 const PDF_PATH = /^pdf\/[A-Za-z0-9_-]+\.pdf$/;
 const MAX_PDF_BYTES = 12 * 1024 * 1024;
 const MAX_HTML_BYTES = 8 * 1024 * 1024;
+const PORTAL_TIMEOUT = 25_000;
 
 let pending = Promise.resolve();
 const withExalabLock = operation => {
@@ -28,7 +29,34 @@ const sessionExpired = () => new ExalabError('EXALAB_SESSION_EXPIRED',
 const unavailable = () => new ExalabError('EXALAB_UNAVAILABLE', 'No se pudo conectar con Exalab.', 503);
 const responseTooLarge = () => new ExalabError('EXALAB_RESPONSE_TOO_LARGE', 'La respuesta de Exalab excede el límite permitido.');
 
+const requestPortal = async (context, target, form) => {
+  if (form ? target !== CONSULT && target !== WINDOW : target !== INDEX && !PDF_PATH.test(target)) throw changed();
+  let result;
+  try {
+    const data = form ? Buffer.from(new URLSearchParams(form).toString()) : undefined;
+    result = await context.fetch(BASE + target, {
+      method: data ? 'POST' : 'GET', data, maxRedirects: 0, timeout: PORTAL_TIMEOUT,
+      headers: { Referer: BASE + INDEX, ...(data ? {
+        'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest',
+      } : {}) },
+    });
+    const status = result.status();
+    if (!result.ok()) return { status, contentType: '', bytes: Buffer.alloc(0) };
+    const headers = result.headers();
+    const limit = PDF_PATH.test(target) ? MAX_PDF_BYTES : MAX_HTML_BYTES;
+    if (Number(headers['content-length']) > limit) throw responseTooLarge();
+    const bytes = await result.body();
+    if (bytes.length > limit) throw responseTooLarge();
+    return { status, contentType: headers['content-type'] || '', bytes };
+  } catch (error) {
+    if (error instanceof ExalabError) throw error;
+    throw unavailable();
+  } finally {
+    await result?.dispose().catch(() => {});
+  }
+};
+
 module.exports = {
   INDEX, CONSULT, WINDOW, PDF_PATH, MAX_PDF_BYTES, MAX_HTML_BYTES,
-  withExalabLock, validateBridgeSource, sessionExpired, unavailable, responseTooLarge,
+  withExalabLock, validateBridgeSource, sessionExpired, unavailable, responseTooLarge, requestPortal,
 };

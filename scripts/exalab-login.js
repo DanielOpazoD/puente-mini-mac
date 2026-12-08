@@ -1,21 +1,17 @@
-const { randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const { existsSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { chromium } = require('playwright');
 const { BASE } = require('../services/exalabHtml');
-const { INDEX } = require('../services/exalabPortal');
-const { PROFILE_DIRECTORY, READY_FILE, createProfileRelay } = require('../services/exalabProfile');
+const { INDEX, CONSULT, WINDOW } = require('../services/exalabPortal');
+const { ExalabProfile } = require('../services/exalabProfile');
 
 const MAC_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
-const prepareProfile = async () => {
-  await fs.mkdir(PROFILE_DIRECTORY, { mode: 0o700, recursive: true });
-  const directory = await fs.lstat(PROFILE_DIRECTORY);
-  if (!directory.isDirectory() || directory.uid !== process.getuid()) throw new Error('Perfil local inválido.');
-  await fs.chmod(PROFILE_DIRECTORY, 0o700);
-  const browserProfile = path.join(PROFILE_DIRECTORY, 'chromium');
+const prepareProfile = async profile => {
+  await profile.prepareDirectory();
+  const browserProfile = path.join(profile.directory, 'chromium');
   const preferences = path.join(browserProfile, 'Default', 'Preferences');
   await fs.mkdir(path.dirname(preferences), { recursive: true });
   try {
@@ -32,49 +28,41 @@ const prepareProfile = async () => {
 };
 
 const isExalabIndex = url => [BASE, BASE + INDEX].includes(url.split(/[?#]/, 1)[0]);
+const cookieUrls = [INDEX, CONSULT, WINDOW, 'pdf/'].map(target => BASE + target);
 
 async function main() {
   process.umask(0o077);
+  const profile = new ExalabProfile();
   const channel = process.platform === 'darwin' && existsSync(MAC_CHROME) ? 'chrome' : undefined;
-  const context = await chromium.launchPersistentContext(await prepareProfile(), {
+  const context = await chromium.launchPersistentContext(await prepareProfile(profile), {
     channel, headless: false, viewport: null, chromiumSandbox: true,
   });
   const browserClosed = once(context, 'close');
-  const relay = createProfileRelay(context.request);
-  const socketName = 's-' + randomBytes(6).toString('hex');
-  const socketPath = path.join(PROFILE_DIRECTORY, socketName);
   try {
-    relay.listen(socketPath);
-    await once(relay, 'listening');
-    await fs.chmod(socketPath, 0o600);
     const observe = page => {
+      let navigation = 0;
       const check = async () => {
+        const observed = ++navigation;
         if (!isExalabIndex(page.url())) return;
         try {
           await page.locator('#rut').waitFor({ state: 'attached', timeout: 20_000 });
-          if (!isExalabIndex(page.url())) return;
-          const pending = path.join(PROFILE_DIRECTORY, 'ready-' + randomBytes(6).toString('hex'));
-          await fs.writeFile(pending, socketName, { mode: 0o600, flag: 'wx' });
-          await fs.rename(pending, READY_FILE);
+          const cookies = await context.cookies(cookieUrls);
+          const userAgent = await page.evaluate(() => navigator.userAgent);
+          if (observed !== navigation || !isExalabIndex(page.url())) return;
+          await profile.saveLogin({ cookies, userAgent });
+          console.log('Sesión de Exalab guardada para el puente.');
         } catch { /* The browser remains available for manual login. */ }
       };
       page.on('domcontentloaded', check);
-      void check();
     };
     context.on('page', observe);
     context.pages().forEach(observe);
     const page = context.pages()[0] || await context.newPage();
-    console.log('Inicia sesión manualmente en Exalab. Deja abierto este navegador para usar el puente.');
+    console.log('Inicia sesión manualmente en Exalab. El puente guardará la sesión cuando aparezca Consulta Exámenes.');
     await page.goto(BASE + INDEX, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
     await browserClosed;
   } finally {
     await context.close().catch(() => {});
-    if (relay.listening) {
-      const closed = once(relay, 'close');
-      relay.close();
-      relay.closeAllConnections();
-      await closed;
-    }
   }
 }
 

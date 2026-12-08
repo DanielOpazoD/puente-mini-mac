@@ -7,7 +7,7 @@ const { createApp } = require('../server');
 const { BASE } = require('../services/exalabHtml');
 const { ExalabService } = require('../services/exalabService');
 const { ExalabExtensionService, KEEP_ALIVE_INTERVAL } = require('../services/exalabExtensionService');
-const { createProfileRelay, requestProfile } = require('../services/exalabProfile');
+const { ExalabProfile } = require('../services/exalabProfile');
 const { INDEX, CONSULT, WINDOW, MAX_PDF_BYTES, validateBridgeSource } = require('../services/exalabPortal');
 
 const token = 'synthetic-exalab-bridge-token-0123456789';
@@ -25,6 +25,11 @@ const list = `<table><tr onclick="other()"><td>Control</td></tr>` +
   '<td>Laboratorio de prueba</td><td>Examen de prueba</td></tr></table>';
 const viewer = `<object data="/web_ssmo/${folderPdf}"></object>`;
 const original = Buffer.from('%PDF-1.4\nDocumento sintético\n%%EOF\n');
+const login = {
+  cookies: [{ name: 'PHPSESSID', value: 'synthetic-session', domain: 'exalab.saludoriente.cl', path: '/',
+    expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }],
+  userAgent: 'Synthetic Browser',
+};
 
 const upstream = (value, status = 200, contentType = 'text/html; charset=utf-8') => ({
   status: () => status, ok: () => status === 200, headers: () => ({ 'content-type': contentType }),
@@ -40,32 +45,29 @@ const defaultReply = async url => {
   }
 };
 
-describe('rutas Exalab de la extensión y transporte por socket privado', () => {
-  let temp, relay, server, origin, portal, service;
+describe('rutas Exalab de la extensión con sesión persistente', () => {
+  let temp, profile, server, origin, portal, service;
   beforeAll(async () => {
     temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ex-'));
-    const ready = path.join(temp, 'ready');
-    const socket = 's-0123456789ab';
     portal = jest.fn(defaultReply);
-    relay = createProfileRelay({ fetch: portal });
-    relay.listen(path.join(temp, socket));
-    await once(relay, 'listening');
-    await fs.writeFile(ready, socket);
-    service = new ExalabExtensionService({ transport: (target, form) => requestProfile(target, form, ready) });
+    profile = new ExalabProfile({ directory: temp, createContext: async ({ storageState }) => ({
+      fetch: portal, storageState: async () => storageState, dispose: async () => {},
+    }) });
+    service = new ExalabExtensionService({ profile });
     server = createApp({ getExalabExtension: () => service }).listen(0, '127.0.0.1');
     await once(server, 'listening');
     origin = `http://127.0.0.1:${server.address().port}`;
   });
-  beforeEach(() => {
+  beforeEach(async () => {
     config.apiToken = legacyToken;
     jest.spyOn(config, 'readExalabExtensionToken').mockResolvedValue(token);
     portal.mockReset().mockImplementation(defaultReply);
+    await profile.saveLogin(login);
   });
   afterEach(() => { service.stopKeepAlive(); jest.restoreAllMocks(); });
   afterAll(async () => {
     await new Promise(resolve => server.close(resolve));
     await service.close();
-    await new Promise(resolve => relay.close(resolve));
     await fs.rm(temp, { recursive: true, force: true });
   });
 
@@ -137,10 +139,26 @@ describe('rutas Exalab de la extensión y transporte por socket privado', () => 
 
   test('reconoce al portal de inicio de sesión si la sesión vence después de comprobar index.php', async () => {
     portal.mockImplementation(url => url === BASE + INDEX ? defaultReply(url) : upstream('<h1>ClaveÚnica</h1>'));
-    for (const res of [await call('exams?rut=' + rut), await download()]) {
+    for (const operation of [() => call('exams?rut=' + rut), download]) {
+      await profile.saveLogin(login);
+      const res = await operation();
       expect(res.status).toBe(503);
       expect(await res.json()).toMatchObject({ code: 'EXALAB_SESSION_EXPIRED' });
     }
+  });
+
+  test('recarga un inicio manual nuevo en el mismo servidor después de una expiración', async () => {
+    portal.mockResolvedValueOnce(upstream('<h1>ClaveÚnica</h1>'));
+    const expired = await call('health');
+    expect(expired.status).toBe(503);
+    expect(await expired.json()).toMatchObject({ code: 'EXALAB_SESSION_EXPIRED' });
+    expect((await call('health')).status).toBe(503);
+    expect(portal).toHaveBeenCalledTimes(1);
+    await profile.saveLogin({ ...login, cookies: [{ ...login.cookies[0], value: 'synthetic-relogin' }] });
+    const active = await call('health');
+    expect(active.status).toBe(200);
+    expect(await active.json()).toMatchObject({ sessionActive: true });
+    expect(portal).toHaveBeenCalledTimes(2);
   });
 
   test('devuelve el mismo PDF y solo envía el RUT sin DV a ventana.php', async () => {
@@ -241,11 +259,12 @@ describe('rutas Exalab de la extensión y transporte por socket privado', () => 
   });
 });
 
-test('consulta index.php cada nueve minutos y detiene el temporizador al caducar', async () => {
+test('consulta index.php cada cuatro minutos y detiene el temporizador al caducar', async () => {
+  expect(KEEP_ALIVE_INTERVAL).toBe(240_000);
   jest.useFakeTimers();
   const transport = jest.fn(async () => ({ status: 200, bytes: Buffer.from(authenticatedPage), contentType: 'text/html' }));
   const hasRut = jest.fn(async () => true);
-  const service = new ExalabExtensionService({ transport, html: { hasRut } });
+  const service = new ExalabExtensionService({ profile: { withSession: operation => operation(transport) }, html: { hasRut } });
   try {
     await service.health();
     await jest.advanceTimersByTimeAsync(KEEP_ALIVE_INTERVAL - 1);
@@ -264,13 +283,13 @@ test('consulta index.php cada nueve minutos y detiene el temporizador al caducar
   }
 });
 
-test('el perfil abierto arma el keep-alive sin una llamada previa de Atenciones Previas', async () => {
+test('el login guardado arma el keep-alive al arrancar Express', async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ex-ka-'));
-  const readyFile = path.join(temp, 'ready');
-  await fs.writeFile(readyFile, 's-0123456789ab');
+  const loginFile = path.join(temp, 'login.bin');
+  await fs.writeFile(loginFile, 'synthetic');
   jest.useFakeTimers();
   const transport = jest.fn(async () => ({ status: 302, bytes: Buffer.alloc(0), contentType: '' }));
-  const service = new ExalabExtensionService({ transport, readyFile });
+  const service = new ExalabExtensionService({ profile: { loginFile, withSession: operation => operation(transport) } });
   try {
     service.startKeepAlive();
     await jest.advanceTimersByTimeAsync(2 * KEEP_ALIVE_INTERVAL);

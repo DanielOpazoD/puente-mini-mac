@@ -1,105 +1,145 @@
-const http = require('node:http');
-const { readFile } = require('node:fs/promises');
+const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto');
+const { constants } = require('node:fs');
+const fs = require('node:fs/promises');
 const path = require('node:path');
-const { BASE, ExalabError, normalizeRut } = require('./exalabHtml');
-const {
-  INDEX, CONSULT, WINDOW, PDF_PATH, MAX_PDF_BYTES, MAX_HTML_BYTES,
-  validateBridgeSource, sessionExpired, unavailable, responseTooLarge,
-} = require('./exalabPortal');
+const { request } = require('playwright');
+const { BASE, ExalabError } = require('./exalabHtml');
+const { requestPortal, sessionExpired, unavailable } = require('./exalabPortal');
 
 const PROFILE_DIRECTORY = path.join(__dirname, '..', '.exalab-profile');
-const READY_FILE = path.join(PROFILE_DIRECTORY, 'ready');
-const SOCKET_NAME = /^s-[a-f0-9]{12}$/;
-const FORM_LIMIT = 8 * 1024;
-const PORTAL_TIMEOUT = 25_000;
+const PORTAL_HOST = new URL(BASE).hostname;
+const COOKIE_DOMAINS = new Set([PORTAL_HOST, PORTAL_HOST.slice(PORTAL_HOST.indexOf('.') + 1)]);
 
-const readBytes = async (stream, limit) => {
-  const chunks = [];
-  let length = 0;
-  for await (const chunk of stream) {
-    length += chunk.length;
-    if (length > limit) throw responseTooLarge();
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, length);
-};
+const portalCookies = cookies => (Array.isArray(cookies) ? cookies : [])
+  .filter(cookie => cookie && typeof cookie.name === 'string' && typeof cookie.value === 'string' &&
+    typeof cookie.domain === 'string' && COOKIE_DOMAINS.has(cookie.domain.toLowerCase().replace(/^\./, '')) &&
+    typeof cookie.path === 'string' && cookie.path.startsWith('/') &&
+    (cookie.expires === undefined || cookie.expires === -1 || cookie.expires > Date.now() / 1000))
+  .map(({ name, value, domain, path, expires = -1, httpOnly, secure, sameSite }) =>
+    ({ name, value, domain, path, expires, httpOnly, secure, sameSite }));
+const hasSession = cookies => cookies.some(cookie => cookie.name === 'PHPSESSID' && cookie.value);
 
-const validEndpoint = (method, target) => method === 'GET'
-  ? target === INDEX || PDF_PATH.test(target)
-  : method === 'POST' && (target === CONSULT || target === WINDOW);
-
-const requestProfile = async (target, parameters, readyFile = READY_FILE) => {
-  const method = parameters ? 'POST' : 'GET';
-  if (!validEndpoint(method, target)) throw unavailable();
+async function readPrivate(file) {
+  const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    const socketName = (await readFile(readyFile, 'utf8')).trim();
-    if (!SOCKET_NAME.test(socketName)) throw unavailable();
-    const body = parameters ? new URLSearchParams(parameters).toString() : undefined;
-    return await new Promise((resolve, reject) => {
-      const request = http.request({
-        socketPath: path.join(path.dirname(readyFile), socketName),
-        path: '/' + target, method, signal: AbortSignal.timeout(PORTAL_TIMEOUT + 5_000),
-        headers: body ? { 'Content-Length': Buffer.byteLength(body) } : {},
-      }, async response => {
-        try {
-          const bytes = await readBytes(response, PDF_PATH.test(target) ? MAX_PDF_BYTES : MAX_HTML_BYTES);
-          resolve({ status: response.statusCode, contentType: response.headers['content-type'] || '', bytes });
-        } catch (error) { reject(error); }
-      });
-      request.once('error', reject);
-      request.end(body);
-    });
-  } catch (error) {
-    if (error instanceof ExalabError) throw error;
-    if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') throw sessionExpired();
-    throw unavailable();
-  }
-};
+    const info = await fd.stat();
+    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o600) throw unavailable();
+    return await fd.readFile();
+  } finally { await fd.close(); }
+}
 
-const readForm = async (request, target) => {
-  const body = await readBytes(request, FORM_LIMIT);
-  const form = new URLSearchParams(body.toString());
-  if (target === CONSULT && form.size === 1 && normalizeRut(form.get('rut')) === form.get('rut')) return body;
-  if (target === WINDOW && form.size === 3 && /^\d{1,8}$/.test(form.get('rut') || '')) {
-    validateBridgeSource(form.get('url'), form.get('id') || '');
-    return body;
-  }
-  throw new Error('Formulario Exalab inválido.');
-};
-
-const createProfileRelay = browserRequest => http.createServer(async (request, response) => {
-  const target = request.url.slice(1);
-  if (!validEndpoint(request.method, target)) return response.writeHead(404).end();
-  let data;
+async function writePrivate(file, bytes, exclusive = false) {
+  const temporary = file + '.' + randomBytes(8).toString('hex');
+  const fd = await fs.open(temporary, 'wx', 0o600);
   try {
-    if (request.method === 'POST') data = await readForm(request, target);
-  } catch {
-    return response.writeHead(400).end();
-  }
-  let result;
-  try {
-    result = await browserRequest.fetch(BASE + target, {
-      method: request.method, data, maxRedirects: 0, timeout: PORTAL_TIMEOUT,
-      headers: { Referer: BASE + INDEX, ...(data ? {
-        'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest',
-      } : {}) },
-    });
-    if (!result.ok()) return response.writeHead(result.status()).end();
-    const headers = result.headers();
-    const limit = PDF_PATH.test(target) ? MAX_PDF_BYTES : MAX_HTML_BYTES;
-    if (Number(headers['content-length']) > limit) return response.writeHead(413).end();
-    const body = await result.body();
-    if (body.length > limit) return response.writeHead(413).end();
-    return response.writeHead(result.status(), {
-      'Content-Type': headers['content-type'] || 'application/octet-stream',
-      'Content-Length': body.length,
-    }).end(body);
-  } catch {
-    if (!response.headersSent) response.writeHead(502).end();
-    else response.destroy();
+    try {
+      await fd.writeFile(bytes);
+      await fd.sync();
+    } finally { await fd.close(); }
+    if (exclusive) await fs.link(temporary, file);
+    else await fs.rename(temporary, file);
   } finally {
-    await result?.dispose().catch(() => {});
+    await fs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }
-});
+}
 
-module.exports = { PROFILE_DIRECTORY, READY_FILE, requestProfile, createProfileRelay };
+async function readRecord(file, key) {
+  let bytes;
+  try { bytes = await readPrivate(file); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  try {
+    const cipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12));
+    cipher.setAuthTag(bytes.subarray(12, 28));
+    return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function writeRecord(file, key, value) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const payload = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+  await writePrivate(file, Buffer.concat([iv, cipher.getAuthTag(), payload]));
+}
+
+class ExalabProfile {
+  constructor({ directory = PROFILE_DIRECTORY, createContext = options => request.newContext(options) } = {}) {
+    this.directory = directory;
+    this.loginFile = path.join(directory, 'login.bin');
+    this.stateFile = path.join(directory, 'session.bin');
+    this.keyFile = path.join(directory, 'session.key');
+    this.createContext = createContext;
+  }
+
+  async prepareDirectory() {
+    await fs.mkdir(this.directory, { mode: 0o700, recursive: true });
+    const info = await fs.lstat(this.directory);
+    if (!info.isDirectory() || info.uid !== process.getuid()) throw unavailable();
+    await fs.chmod(this.directory, 0o700);
+  }
+
+  async readKey(create = false) {
+    let key;
+    try { key = await readPrivate(this.keyFile); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      if (!create) throw sessionExpired();
+      try { await writePrivate(this.keyFile, randomBytes(32), true); }
+      catch (createError) { if (createError.code !== 'EEXIST') throw createError; }
+      key = await readPrivate(this.keyFile);
+    }
+    if (key.length !== 32) throw unavailable();
+    return key;
+  }
+
+  // Only the interactive browser writes the login snapshot. Express writes a separate
+  // update tagged with its generation, so a slow response cannot undo a newer login.
+  async saveLogin({ cookies, userAgent }) {
+    const scoped = portalCookies(cookies);
+    if (!hasSession(scoped)) throw sessionExpired();
+    if (typeof userAgent !== 'string' || !userAgent || /[\r\n]/.test(userAgent)) throw unavailable();
+    await this.prepareDirectory();
+    const login = { generation: randomBytes(16).toString('hex'), userAgent, cookies: scoped };
+    await writeRecord(this.loginFile, await this.readKey(true), login);
+  }
+
+  async withSession(operation) {
+    let key, login, context;
+    try {
+      key = await this.readKey();
+      login = await readRecord(this.loginFile, key);
+      if (!login?.generation) throw sessionExpired();
+      const update = await readRecord(this.stateFile, key);
+      const active = update?.generation === login.generation ? update : login;
+      const cookies = portalCookies(active.cookies);
+      if (active.expired || !hasSession(cookies)) throw sessionExpired();
+      context = await this.createContext({ userAgent: login.userAgent, storageState: { cookies, origins: [] } });
+    } catch (error) {
+      if (error instanceof ExalabError) throw error;
+      throw unavailable();
+    }
+
+    let result, failure;
+    try {
+      result = await operation((target, form) => requestPortal(context, target, form));
+    } catch (error) { failure = error; }
+
+    try {
+      const generation = login.generation;
+      const cookies = portalCookies((await context.storageState()).cookies);
+      const expired = failure?.code === 'EXALAB_SESSION_EXPIRED' || !hasSession(cookies);
+      await writeRecord(this.stateFile, key, expired ? { generation, expired } : { generation, cookies });
+      if (expired && !failure) failure = sessionExpired();
+    } catch {
+      if (!failure) failure = unavailable();
+    } finally { await context.dispose().catch(() => {}); }
+    if (failure) throw failure;
+    return result;
+  }
+}
+
+module.exports = { ExalabProfile, PROFILE_DIRECTORY };

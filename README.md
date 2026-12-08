@@ -8,9 +8,12 @@ el entorno de Express. Recarga Express después de instalar el código.
 
 Desde el escritorio del Mac que ejecuta el puente, abre el navegador con
 `npm run exalab-login`. Entra manualmente con ClaveÚnica y completa cualquier
-verificación en pantalla. Deja abierto ese navegador. El perfil dedicado tiene
-el guardado de contraseñas desactivado y el puente accede a la sesión por un
-socket privado del mismo usuario. El perfil queda en `.exalab-profile/`.
+verificación en pantalla. Cuando aparezca Consulta Exámenes, el script confirma
+que guardó la sesión. Puedes cerrar el navegador después de esa confirmación.
+El perfil tiene el guardado de contraseñas desactivado. Las cookies del portal,
+incluida `PHPSESSID` de sesión, se guardan cifradas en `.exalab-profile/`, con
+permisos 0600. Express lee el último inicio en cada operación y guarda las
+rotaciones de cookies devueltas por Exalab.
 
 Las rutas requieren `Authorization: Bearer <EXALAB_EXTENSION_TOKEN>`.
 
@@ -19,8 +22,9 @@ Las rutas requieren `Authorization: Bearer <EXALAB_EXTENSION_TOKEN>`.
 - `POST /api/exalab/pdf` recibe `{source,id,rut}` del listado y devuelve el PDF original, hasta 12 MiB.
 
 Si aparece `EXALAB_SESSION_EXPIRED`, vuelve a `index.php` en el perfil de Exalab
-e inicia sesión manualmente. El puente comprueba esa página cada nueve minutos
-mientras la sesión se mantiene activa. Una sesión vencida detiene el temporizador.
+e inicia sesión manualmente. El puente comprueba esa página cada cuatro minutos
+mientras la sesión se mantiene activa. Al caducar se detiene el temporizador y
+un nuevo inicio manual lo vuelve a activar.
 La conexión con el portal usa HTTPS. Para los PDF, el puente valida cada origen
 contra la lista de orígenes admitidos y conserva los datos de la consulta en memoria.
 
