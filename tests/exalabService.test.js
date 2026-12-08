@@ -131,16 +131,27 @@ test('a silent reconnection binds only the Exalab user who consented', async () 
 });
 
 test('disconnect and newer pairings invalidate an in-flight connection', async () => {
-  let release;
-  transport.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-  const pending = connect(); service.disconnect(owner);
-  release(new Response('<input id="rut">'));
+  const holdRequest = () => {
+    let release;
+    const response = new Promise(resolve => { release = () => resolve(new Response('<input id="rut">')); });
+    const started = new Promise(resolve => {
+      transport.mockImplementationOnce(() => { resolve(); return response; });
+    });
+    return { started, release };
+  };
+  const first = holdRequest();
+  const pending = connect();
+  await first.started;
+  service.disconnect(owner);
+  first.release();
   await expect(pending).rejects.toMatchObject({ code: 'SESSION_REQUIRED' });
-  transport.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-  const older = connect(); const newest = service.pair(owner).pair;
-  await service.connect(newest, session);
-  release(new Response('<input id="rut">'));
+  const second = holdRequest();
+  const older = connect();
+  await second.started;
+  const newest = service.connect(service.pair(owner).pair, session);
+  second.release();
   await expect(older).rejects.toMatchObject({ code: 'SESSION_REQUIRED' });
+  await newest;
   await expect(service.status(owner)).resolves.toMatchObject({ connected: true, expiresAt: expect.any(Number) });
 });
 

@@ -1,0 +1,283 @@
+const { once } = require('node:events');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const config = require('../config/env');
+const { createApp } = require('../server');
+const { BASE } = require('../services/exalabHtml');
+const { ExalabService } = require('../services/exalabService');
+const { ExalabExtensionService, KEEP_ALIVE_INTERVAL } = require('../services/exalabExtensionService');
+const { createProfileRelay, requestProfile } = require('../services/exalabProfile');
+const { INDEX, CONSULT, WINDOW, MAX_PDF_BYTES, validateBridgeSource } = require('../services/exalabPortal');
+
+const token = 'synthetic-exalab-bridge-token-0123456789';
+const legacyToken = 'synthetic-legacy-bridge-token-0123456789';
+const rut = '12345678-5';
+const source = 'http://localhost/web_ssmo/proactive/getexamen.php?id=42';
+const folderPdf = 'pdf/synthetic-report.pdf';
+const study = { source, id: '42', rut };
+const authenticatedPage = '<h1>Consulta Exámenes</h1><input id="rut">';
+const emptyList = '<h3>Folios Asociados</h3><table><tr><th>Num</th><th>N Examen</th><th>Fecha</th><th>Hora</th>' +
+  '<th>Rut</th><th>Nombre</th><th>Laboratorio/Procedencia</th><th>Examenes</th></tr></table>';
+const list = `<table><tr onclick="other()"><td>Control</td></tr>` +
+  `<tr onclick="ver_ficha_param2('${source}',42,12345678)"><td>1</td><td>42</td>` +
+  `<td>05-12-2026</td><td>09:08:07</td><td>${rut}</td><td>PERSONA DE PRUEBA</td>` +
+  '<td>Laboratorio de prueba</td><td>Examen de prueba</td></tr></table>';
+const viewer = `<object data="/web_ssmo/${folderPdf}"></object>`;
+const original = Buffer.from('%PDF-1.4\nDocumento sintético\n%%EOF\n');
+
+const upstream = (value, status = 200, contentType = 'text/html; charset=utf-8') => ({
+  status: () => status, ok: () => status === 200, headers: () => ({ 'content-type': contentType }),
+  body: async () => Buffer.from(value), dispose: async () => {},
+});
+const defaultReply = async url => {
+  switch (url) {
+    case BASE + INDEX: return upstream(authenticatedPage);
+    case BASE + CONSULT: return upstream(list);
+    case BASE + WINDOW: return upstream(viewer);
+    case BASE + folderPdf: return upstream(original, 200, 'application/pdf');
+    default: throw new Error('Destino sintético inesperado');
+  }
+};
+
+describe('rutas Exalab de la extensión y transporte por socket privado', () => {
+  let temp, relay, server, origin, portal, service;
+  beforeAll(async () => {
+    temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ex-'));
+    const ready = path.join(temp, 'ready');
+    const socket = 's-0123456789ab';
+    portal = jest.fn(defaultReply);
+    relay = createProfileRelay({ fetch: portal });
+    relay.listen(path.join(temp, socket));
+    await once(relay, 'listening');
+    await fs.writeFile(ready, socket);
+    service = new ExalabExtensionService({ transport: (target, form) => requestProfile(target, form, ready) });
+    server = createApp({ getExalabExtension: () => service }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    origin = `http://127.0.0.1:${server.address().port}`;
+  });
+  beforeEach(() => {
+    config.apiToken = legacyToken;
+    jest.spyOn(config, 'readExalabExtensionToken').mockResolvedValue(token);
+    portal.mockReset().mockImplementation(defaultReply);
+  });
+  afterEach(() => { service.stopKeepAlive(); jest.restoreAllMocks(); });
+  afterAll(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await service.close();
+    await new Promise(resolve => relay.close(resolve));
+    await fs.rm(temp, { recursive: true, force: true });
+  });
+
+  const call = (url, options = {}) => fetch(origin + '/api/exalab/' + url, {
+    ...options, headers: { Authorization: 'Bearer ' + token, ...options.headers },
+  });
+  const download = (body = study) => call('pdf', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+  test('la clave de Exalab protege las tres rutas e impide usar la de Syslab', async () => {
+    for (const [url, method] of [['health', 'GET'], ['exams', 'GET'], ['pdf', 'POST']]) {
+      for (const authorization of ['', 'Bearer ' + legacyToken, 'Bearer ' + token.slice(0, -1) + 'x']) {
+        const res = await call(url, { method, headers: { Authorization: authorization } });
+        expect(res.status).toBe(401);
+        expect(await res.json()).toEqual({ ok: false, code: 'EXALAB_AUTH_ERROR', error: expect.any(String) });
+      }
+    }
+    expect((await call('session')).status).toBe(401);
+    expect((await call('pdf')).status).toBe(401);
+    expect((await call('health', { method: 'HEAD' })).status).toBe(401);
+    const syslab = await fetch(origin + '/live', { headers: { Authorization: 'Bearer ' + token } });
+    expect(syslab.status).toBe(401);
+    config.readExalabExtensionToken.mockResolvedValueOnce('x'.repeat(31));
+    expect((await call('health', { headers: { Authorization: 'Bearer ' + 'x'.repeat(31) } })).status).toBe(401);
+    expect(portal).not.toHaveBeenCalled();
+  });
+
+  test('health verifica #rut y devuelve el contrato con una fecha ISO', async () => {
+    const res = await call('health');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.json()).toEqual({ ok: true, connected: true, sessionActive: true, service: 'EXALAB Bridge',
+      version: '1.0.0', sessionCheckedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT.*Z$/) });
+    expect(portal.mock.calls.map(([url]) => url)).toEqual([BASE + INDEX]);
+  });
+
+  test('valida DV, envía el formulario indicado y devuelve solo los campos del contrato', async () => {
+    const invalid = await call('exams?rut=12345678-6');
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ ok: false, code: 'EXALAB_INVALID_RUT' });
+    expect(portal).not.toHaveBeenCalled();
+    const res = await call('exams?rut=12.345.678-5');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, rut, data: [{ id: '42', rut, date: '2026-12-05', time: '09:08:07',
+      laboratory: 'Laboratorio de prueba', exams: 'Examen de prueba', source }] });
+    const [url, request] = portal.mock.calls[1];
+    expect(url).toBe(BASE + CONSULT);
+    expect(request.method).toBe('POST');
+    expect(request.maxRedirects).toBe(0);
+    expect(request.data.toString()).toBe(`rut=${rut}`);
+    expect(request.headers).not.toHaveProperty('Authorization');
+    portal.mockImplementation(url => url === BASE + CONSULT ? upstream(emptyList) : defaultReply(url));
+    expect(await (await call('exams?rut=' + rut)).json()).toEqual({ ok: true, rut, data: [] });
+  });
+
+  test.each([[302, ''], [200, '<a href="pantallassmo.php">Acceso</a>'], [200, '<h1>Clave&Uacute;nica</h1>']])(
+    'una sesión expirada rechaza las consultas, también con HTTP %i del portal', async (status, html) => {
+      portal.mockImplementation(async () => upstream(html, status));
+      const res = await call('health');
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ ok: false, connected: true, sessionActive: false, code: 'EXALAB_SESSION_EXPIRED',
+        error: expect.any(String) });
+      for (const clinical of [await call('exams?rut=' + rut), await download()]) {
+        expect(clinical.status).toBe(503);
+        expect(await clinical.json()).toMatchObject({ ok: false, code: 'EXALAB_SESSION_EXPIRED' });
+      }
+      expect(portal.mock.calls.every(([url]) => url === BASE + INDEX)).toBe(true);
+    });
+
+  test('reconoce al portal de inicio de sesión si la sesión vence después de comprobar index.php', async () => {
+    portal.mockImplementation(url => url === BASE + INDEX ? defaultReply(url) : upstream('<h1>ClaveÚnica</h1>'));
+    for (const res of [await call('exams?rut=' + rut), await download()]) {
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ code: 'EXALAB_SESSION_EXPIRED' });
+    }
+  });
+
+  test('devuelve el mismo PDF y solo envía el RUT sin DV a ventana.php', async () => {
+    const res = await download();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('application/pdf');
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(original);
+    const [url, request] = portal.mock.calls[1];
+    expect(url).toBe(BASE + WINDOW);
+    expect(request.method).toBe('POST');
+    expect(Object.fromEntries(new URLSearchParams(request.data.toString()))).toEqual({ id: '42', rut: '12345678', url: source });
+    expect(portal.mock.calls.map(([url]) => url)).toEqual([BASE + INDEX, BASE + WINDOW, BASE + folderPdf]);
+  });
+
+  test('valida los cuatro orígenes y rechaza parámetros o destinos que salen de la lista', async () => {
+    for (const value of [source, 'https://localhost/web_ssmo/controlador/detalleexamenesexalab.php?id=42',
+      'https://syslab.calvomackenna.cl/detalleexameneshlcm.php?id=42', 'http://10.23.0.255/syslab/detalleexamenes.php?id=42']) {
+      expect(validateBridgeSource(value, '42')).toBe(value);
+    }
+    for (const invalid of [
+      source.replace('id=42', 'id=43'), source + '&id=42', source + '&x=1', source + '#a',
+      source.replace('localhost', 'localhost.example.test'), source.replace('localhost', 'test@localhost'),
+      source.replace('web_ssmo', 'foo/../web_ssmo'), 'http://10.0.0.2:8080/syslab/detalleexamenes.php?id=42',
+      'http://0x0a000002/syslab/detalleexamenes.php?id=42', 'http://127.0.0.1/syslab/detalleexamenes.php?id=42',
+    ]) {
+      const res = await download({ ...study, source: invalid });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ code: 'EXALAB_INVALID_SOURCE' });
+    }
+    expect(portal).not.toHaveBeenCalled();
+  });
+
+  test('acepta exactamente 12 MiB y rechaza archivos mayores, firmas inválidas y visores externos', async () => {
+    const large = Buffer.alloc(MAX_PDF_BYTES + 1);
+    original.copy(large);
+    let result = upstream(large.subarray(0, MAX_PDF_BYTES), 200, 'application/pdf');
+    portal.mockImplementation(url => url === BASE + folderPdf ? result : defaultReply(url));
+    const valid = await download();
+    expect(valid.status).toBe(200);
+    expect((await valid.arrayBuffer()).byteLength).toBe(MAX_PDF_BYTES);
+    result = upstream(large, 200, 'application/pdf');
+    const oversized = await download();
+    expect(oversized.status).toBe(502);
+    expect(await oversized.json()).toMatchObject({ code: 'EXALAB_RESPONSE_TOO_LARGE' });
+    result = upstream('No es PDF', 200, 'application/pdf');
+    expect((await download()).status).toBe(502);
+    portal.mockImplementation(url => url === BASE + WINDOW ? upstream('<iframe src="https://example.test/web_ssmo/pdf/report.pdf"></iframe>')
+      : defaultReply(url));
+    portal.mockClear();
+    expect((await download()).status).toBe(502);
+    expect(portal.mock.calls.map(([url]) => url)).toEqual([BASE + INDEX, BASE + WINDOW]);
+  }, 30_000);
+
+  test('los errores de transporte y de JSON no exponen diagnósticos crudos', async () => {
+    const body = '{"source":"contenido-sintetico-privado"';
+    const malformed = await call('pdf', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    expect(malformed.status).toBe(400);
+    expect(await malformed.text()).not.toContain('contenido-sintetico-privado');
+    portal.mockRejectedValueOnce(new Error('diagnóstico-sintético-privado'));
+    const failed = await call('health');
+    expect(failed.status).toBe(503);
+    expect(await failed.text()).not.toContain('diagnóstico-sintético-privado');
+  });
+
+  test('serializa un PDF completo frente a otro examen y la integración existente', async () => {
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    let started;
+    const entered = new Promise(resolve => { started = resolve; });
+    portal.mockImplementation(async url => {
+      if (url === BASE + WINDOW) { started(); await hold; }
+      return defaultReply(url);
+    });
+    const legacyFetch = jest.fn(async () => new Response(authenticatedPage));
+    const legacy = new ExalabService({ fetchImpl: legacyFetch });
+    const pendingPdf = service.pdf(study);
+    const owner = 'a'.repeat(64);
+    try {
+      await entered;
+      const waitingExams = service.exams(rut);
+      const waitingLegacy = legacy.connect(legacy.pair(owner).pair, {
+        cookies: [{ name: 'PHPSESSID', value: 'synthetic', domain: 'exalab.saludoriente.cl' }], userAgent: 'Synthetic',
+      });
+      await new Promise(setImmediate);
+      expect(portal.mock.calls.map(([url]) => url)).toEqual([BASE + INDEX, BASE + WINDOW]);
+      expect(legacyFetch).not.toHaveBeenCalled();
+      release();
+      await expect(pendingPdf).resolves.toEqual(original);
+      await expect(waitingExams).resolves.toMatchObject({ ok: true });
+      await expect(waitingLegacy).resolves.toMatchObject({ connected: true });
+      expect(portal.mock.calls.map(([url]) => url)).toEqual([
+        BASE + INDEX, BASE + WINDOW, BASE + folderPdf, BASE + INDEX, BASE + CONSULT,
+      ]);
+    } finally {
+      release();
+      await legacy.close();
+    }
+  });
+});
+
+test('consulta index.php cada nueve minutos y detiene el temporizador al caducar', async () => {
+  jest.useFakeTimers();
+  const transport = jest.fn(async () => ({ status: 200, bytes: Buffer.from(authenticatedPage), contentType: 'text/html' }));
+  const hasRut = jest.fn(async () => true);
+  const service = new ExalabExtensionService({ transport, html: { hasRut } });
+  try {
+    await service.health();
+    await jest.advanceTimersByTimeAsync(KEEP_ALIVE_INTERVAL - 1);
+    expect(transport).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(transport).toHaveBeenCalledTimes(2);
+    hasRut.mockResolvedValueOnce(false);
+    await jest.advanceTimersByTimeAsync(3 * KEEP_ALIVE_INTERVAL);
+    expect(transport.mock.calls).toEqual([[INDEX, undefined], [INDEX, undefined], [INDEX, undefined]]);
+    await service.health();
+    await jest.advanceTimersByTimeAsync(KEEP_ALIVE_INTERVAL);
+    expect(transport).toHaveBeenCalledTimes(5);
+  } finally {
+    await service.close();
+    jest.useRealTimers();
+  }
+});
+
+test('el perfil abierto arma el keep-alive sin una llamada previa de Atenciones Previas', async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ex-ka-'));
+  const readyFile = path.join(temp, 'ready');
+  await fs.writeFile(readyFile, 's-0123456789ab');
+  jest.useFakeTimers();
+  const transport = jest.fn(async () => ({ status: 302, bytes: Buffer.alloc(0), contentType: '' }));
+  const service = new ExalabExtensionService({ transport, readyFile });
+  try {
+    service.startKeepAlive();
+    await jest.advanceTimersByTimeAsync(2 * KEEP_ALIVE_INTERVAL);
+    expect(transport.mock.calls).toEqual([[INDEX, undefined]]);
+  } finally {
+    await service.close();
+    jest.useRealTimers();
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+});

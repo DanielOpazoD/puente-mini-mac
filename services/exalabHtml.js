@@ -8,8 +8,8 @@ const changed = () => new ExalabError('SOURCE_CHANGED', 'No se pudo verificar la
 const expired = () => new ExalabError('SESSION_REQUIRED', 'Conecta o renueva tu sesión personal de Exalab desde HHR con la extensión activada.', 409);
 const normalizeRut = value => {
   const rut = typeof value === 'string' ? value.trim().replace(/\./g, '').toUpperCase() : '';
-  const match = /^(\d{7,8})-([0-9K])$/.exec(rut);
-  if (!match) throw new ExalabError('INVALID_RUT', 'Exalab requiere un RUT completo con dígito verificador.', 400);
+  const match = /^(\d{1,8})-([0-9K])$/.exec(rut);
+  if (!match || Number(match[1]) === 0) throw new ExalabError('INVALID_RUT', 'Exalab requiere un RUT completo con dígito verificador.', 400);
   let sum = 0;
   [...match[1]].reverse().forEach((digit, i) => { sum += Number(digit) * (2 + i % 6); });
   const check = 11 - sum % 11;
@@ -61,7 +61,10 @@ const exalabUserName = html => {
 
 class ExalabHtml {
   async document(html, operation) {
-    this.browserPromise ||= chromium.launch({ headless: true });
+    this.browserPromise ||= chromium.launch({ headless: true }).catch(error => {
+      this.browserPromise = null;
+      throw error;
+    });
     const browser = await this.browserPromise;
     const context = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: 'block' });
     try {
@@ -70,6 +73,9 @@ class ExalabHtml {
       await page.setContent(html, { waitUntil: 'domcontentloaded', timeout: 10_000 });
       return await operation(page);
     } finally { await context.close(); }
+  }
+  async hasRut(html) {
+    return this.document(html, async page => await page.locator('#rut').count() > 0);
   }
   async list(html, rut) {
     if (!html.trim()) return [];
@@ -82,11 +88,13 @@ class ExalabHtml {
     })));
     const results = new Map();
     for (const row of model.rows) {
-      if (!row.onclick) continue;
+      if (!row.onclick.trimStart().startsWith('ver_ficha_param2(')) continue;
       const match = /^\s*ver_ficha_param2\(\s*(['"])([^'"]+)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*;?\s*$/.exec(row.onclick);
       if (!match || row.cells.length < 8) throw changed();
       const [, , source, id, body] = match;
-      if (body !== rut.split('-')[0] || normalizeRut(row.cells[4]) !== rut || row.cells[1] !== id) throw changed();
+      let rowRut;
+      try { rowRut = normalizeRut(row.cells[4]); } catch { throw changed(); }
+      if (body !== rut.split('-')[0] || rowRut !== rut || row.cells[1] !== id) throw changed();
       const stamp = /^(\d{2})-(\d{2})-(\d{4})$/.exec(row.cells[2]);
       const date = stamp && `${stamp[3]}-${stamp[2]}-${stamp[1]}`;
       if (!validDate(date) || !/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(row.cells[3])) throw changed();
