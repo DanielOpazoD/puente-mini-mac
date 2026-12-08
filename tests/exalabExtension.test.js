@@ -3,6 +3,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const config = require('../config/env');
+const logger = require('../utils/logger');
 const { createApp } = require('../server');
 const { BASE } = require('../services/exalabHtml');
 const { ExalabService } = require('../services/exalabService');
@@ -117,10 +118,20 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
     expect(url).toBe(BASE + CONSULT);
     expect(request.method).toBe('POST');
     expect(request.maxRedirects).toBe(0);
-    expect(request.data.toString()).toBe(`rut=${rut}`);
+    expect(request.form).toEqual({ rut });
     expect(request.headers).not.toHaveProperty('Authorization');
     portal.mockImplementation(url => url === BASE + CONSULT ? upstream(emptyList) : defaultReply(url));
     expect(await (await call('exams?rut=' + rut)).json()).toEqual({ ok: true, rut, data: [] });
+  });
+
+  test('distingue una respuesta vacía de una tabla vacía con metadatos operativos', async () => {
+    const info = jest.spyOn(logger, 'info').mockReturnValue(logger);
+    for (const [body, shape] of [['', 'vacio'], [emptyList, 'tabla_sin_filas']]) {
+      portal.mockImplementation(url => url === BASE + CONSULT ? upstream(body) : defaultReply(url));
+      expect(await (await call('exams?rut=' + rut)).json()).toEqual({ ok: true, rut, data: [] });
+      expect(info).toHaveBeenLastCalledWith(
+        `Exalab consulta.php http=200 bytes=${Buffer.byteLength(body)} resultado=${shape}`);
+    }
   });
 
   test.each([[302, ''], [200, '<a href="pantallassmo.php">Acceso</a>'], [200, '<h1>Clave&Uacute;nica</h1>']])(
@@ -169,7 +180,7 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
     const [url, request] = portal.mock.calls[1];
     expect(url).toBe(BASE + WINDOW);
     expect(request.method).toBe('POST');
-    expect(Object.fromEntries(new URLSearchParams(request.data.toString()))).toEqual({ id: '42', rut: '12345678', url: source });
+    expect(request.form).toEqual({ id: '42', rut: '12345678', url: source });
     expect(portal.mock.calls.map(([url]) => url)).toEqual([BASE + INDEX, BASE + WINDOW, BASE + folderPdf]);
   });
 

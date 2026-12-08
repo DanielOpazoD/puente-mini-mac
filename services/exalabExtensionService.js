@@ -1,6 +1,7 @@
 const { existsSync, watchFile, unwatchFile } = require('node:fs');
 const { BASE, ExalabError, ExalabHtml, normalizeRut, changed } = require('./exalabHtml');
 const { ExalabProfile } = require('./exalabProfile');
+const logger = require('../utils/logger');
 const {
   INDEX, CONSULT, WINDOW, PDF_PATH, MAX_PDF_BYTES, withExalabLock,
   validateBridgeSource, sessionExpired, unavailable, responseTooLarge,
@@ -12,6 +13,14 @@ const LOGIN_PAGE = /pantallassmo\.php|claveunica\.gob\.cl|clave\s*(?:ú|u|&uacut
 const expired = error => error.code === 'EXALAB_SESSION_EXPIRED';
 const text = ({ bytes, contentType }) => bytes.toString(/charset\s*=\s*['"]?(?:iso-8859-1|latin-1|windows-1252)/i.test(contentType)
   ? 'latin1' : 'utf8');
+const authenticatedHtml = reply => {
+  const html = text(reply);
+  if (LOGIN_PAGE.test(html)) throw sessionExpired();
+  return html;
+};
+const logPortalReply = (target, { status, bytes }, outcome) => {
+  logger.info(`Exalab ${target} http=${status} bytes=${bytes.length} resultado=${outcome}`);
+};
 
 class ExalabExtensionService {
   constructor({ profile = new ExalabProfile(), html = new ExalabHtml() } = {}) {
@@ -28,14 +37,8 @@ class ExalabExtensionService {
     return response;
   }
 
-  async readHtml(transport, target, form) {
-    const html = text(await this.request(transport, target, form));
-    if (target !== INDEX && LOGIN_PAGE.test(html)) throw sessionExpired();
-    return html;
-  }
-
   async checkSession(transport) {
-    const html = await this.readHtml(transport, INDEX);
+    const html = text(await this.request(transport, INDEX));
     if (!await this.html.hasRut(html)) throw sessionExpired();
     return new Date().toISOString();
   }
@@ -64,10 +67,14 @@ class ExalabExtensionService {
   async exams(input) {
     const rut = normalizeRut(input);
     return this.withSession(async transport => {
-      const rows = await this.html.list(await this.readHtml(transport, CONSULT, { rut }), rut);
+      const reply = await this.request(transport, CONSULT, { rut });
+      const html = authenticatedHtml(reply);
+      const rows = await this.html.list(html, rut);
       const data = rows.map(({ id, date, time, laboratory, exams, source }) => ({
         id, rut, date, time, laboratory, exams, source: validateBridgeSource(source, id),
       }));
+      const outcome = rows.length ? 'tabla_con_filas' : html.trim() ? 'tabla_sin_filas' : 'vacio';
+      logPortalReply('consulta.php', reply, outcome);
       return { ok: true, rut, data };
     });
   }
@@ -83,8 +90,8 @@ class ExalabExtensionService {
       throw new ExalabError('EXALAB_INVALID_SOURCE', 'El origen o el folio del PDF no es válido.', 400);
     }
     return this.withSession(async transport => {
-      const html = await this.readHtml(transport, WINDOW, { url: source, id, rut: rut.split('-')[0] });
-      const url = await this.html.pdfUrl(html);
+      const viewer = await this.request(transport, WINDOW, { url: source, id, rut: rut.split('-')[0] });
+      const url = await this.html.pdfUrl(authenticatedHtml(viewer));
       const target = url.startsWith(BASE) && url.slice(BASE.length);
       if (!target || !PDF_PATH.test(target)) throw changed();
       const reply = await this.request(transport, target);
@@ -93,6 +100,8 @@ class ExalabExtensionService {
         if (LOGIN_PAGE.test(text(reply))) throw sessionExpired();
         throw changed();
       }
+      logPortalReply('ventana.php', viewer, 'visor_pdf');
+      logPortalReply('pdf', reply, 'firma_pdf_valida');
       return reply.bytes;
     });
   }

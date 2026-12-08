@@ -7,6 +7,7 @@ const PDF_PATH = /^pdf\/[A-Za-z0-9_-]+\.pdf$/;
 const MAX_PDF_BYTES = 12 * 1024 * 1024;
 const MAX_HTML_BYTES = 8 * 1024 * 1024;
 const PORTAL_TIMEOUT = 25_000;
+const PORTAL_ORIGIN = new URL(BASE).origin;
 
 let pending = Promise.resolve();
 const withExalabLock = operation => {
@@ -33,11 +34,12 @@ const requestPortal = async (context, target, form) => {
   if (form ? target !== CONSULT && target !== WINDOW : target !== INDEX && !PDF_PATH.test(target)) throw changed();
   let result;
   try {
-    const data = form ? Buffer.from(new URLSearchParams(form).toString()) : undefined;
     result = await context.fetch(BASE + target, {
-      method: data ? 'POST' : 'GET', data, maxRedirects: 0, timeout: PORTAL_TIMEOUT,
-      headers: { Referer: BASE + INDEX, ...(data ? {
-        'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest',
+      method: form ? 'POST' : 'GET', form, maxRedirects: 0, timeout: PORTAL_TIMEOUT,
+      headers: { Referer: BASE + INDEX, ...(form ? {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        Origin: PORTAL_ORIGIN,
+        'X-Requested-With': 'XMLHttpRequest',
       } : {}) },
     });
     const status = result.status();
