@@ -116,7 +116,8 @@ class ExalabProfile {
       const update = await readRecord(this.stateFile, key);
       const active = update?.generation === login.generation ? update : login;
       const cookies = portalCookies(active.cookies);
-      if (active.expired || !hasSession(cookies)) throw sessionExpired();
+      if (active.expired) throw sessionExpired(active.reason || 'caducidad_anterior');
+      if (!hasSession(cookies)) throw sessionExpired('cookie_ausente');
       context = await this.createContext({ userAgent: login.userAgent, storageState: { cookies, origins: [] } });
     } catch (error) {
       if (error instanceof ExalabError) throw error;
@@ -131,9 +132,11 @@ class ExalabProfile {
     try {
       const generation = login.generation;
       const cookies = portalCookies((await context.storageState()).cookies);
-      const expired = failure?.code === 'EXALAB_SESSION_EXPIRED' || !hasSession(cookies);
-      await writeRecord(this.stateFile, key, expired ? { generation, expired } : { generation, cookies });
-      if (expired && !failure) failure = sessionExpired();
+      if (!hasSession(cookies) && failure?.code !== 'EXALAB_SESSION_EXPIRED') failure = sessionExpired('cookie_ausente');
+      const updated = failure?.code === 'EXALAB_SESSION_EXPIRED'
+        ? { generation, expired: true, reason: failure.reason }
+        : { generation, cookies };
+      await writeRecord(this.stateFile, key, updated);
     } catch {
       if (!failure) failure = unavailable();
     } finally { await context.dispose().catch(() => {}); }

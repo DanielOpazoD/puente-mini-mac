@@ -9,13 +9,13 @@ const {
 
 const KEEP_ALIVE_INTERVAL = 4 * 60_000;
 const PDF_SIGNATURE = Buffer.from('%PDF-');
-const LOGIN_PAGE = /pantallassmo\.php|claveunica\.gob\.cl|clave\s*(?:ú|u|&uacute;|&#250;)nica/i;
+const LOGIN_PAGE = /pantallassmo\.php|accounts\.claveunica\.gob\.cl\/(?:accounts\/login|openid\/authorize)|iniciar\s+sesi[oó]n\s+con\s+clave\s*(?:ú|u|&uacute;|&#250;|&#xfa;)nica|>\s*clave\s*(?:ú|u|&uacute;|&#250;|&#xfa;)nica\s*</i;
 const expired = error => error.code === 'EXALAB_SESSION_EXPIRED';
 const text = ({ bytes, contentType }) => bytes.toString(/charset\s*=\s*['"]?(?:iso-8859-1|latin-1|windows-1252)/i.test(contentType)
   ? 'latin1' : 'utf8');
 const authenticatedHtml = reply => {
   const html = text(reply);
-  if (LOGIN_PAGE.test(html)) throw sessionExpired();
+  if (LOGIN_PAGE.test(html)) throw sessionExpired('pantalla_ingreso');
   return html;
 };
 const logPortalReply = (target, { status, bytes }, outcome) => {
@@ -31,16 +31,26 @@ class ExalabExtensionService {
 
   async request(transport, target, form) {
     const response = await transport(target, form);
-    if ((response.status >= 300 && response.status < 400) || response.status === 401 || response.status === 403) throw sessionExpired();
+    const reason = response.loginRedirect ? 'redireccion_ingreso' : response.status === 401 ? 'http_401' : null;
+    if (target === INDEX && response.status !== 200) {
+      logPortalReply(INDEX, response, reason || 'respuesta_inconclusa');
+    }
+    if (reason) throw sessionExpired(reason);
     if (response.status === 413) throw responseTooLarge();
     if (response.status !== 200) throw unavailable();
     return response;
   }
 
   async checkSession(transport) {
-    const html = text(await this.request(transport, INDEX));
-    if (!await this.html.hasRut(html)) throw sessionExpired();
-    return new Date().toISOString();
+    const response = await this.request(transport, INDEX);
+    const html = text(response);
+    if (html.trim() && await this.html.hasRut(html)) return new Date().toISOString();
+    if (LOGIN_PAGE.test(html)) {
+      logPortalReply(INDEX, response, 'pantalla_ingreso');
+      throw sessionExpired('pantalla_ingreso');
+    }
+    logPortalReply(INDEX, response, html.trim() ? 'sin_buscador' : 'vacio');
+    throw unavailable();
   }
 
   withSession(operation) {
@@ -52,7 +62,9 @@ class ExalabExtensionService {
         this.armKeepAlive();
         return result;
       } catch (error) {
-        if (expired(error) && this.timer === timer) this.stopKeepAlive();
+        if (expired(error)) {
+          if (this.timer === timer) this.stopKeepAlive();
+        } else this.armKeepAlive();
         throw error;
       }
     });
@@ -101,7 +113,7 @@ class ExalabExtensionService {
       const reply = await this.request(transport, target);
       if (reply.bytes.length > MAX_PDF_BYTES) throw responseTooLarge();
       if (!reply.bytes.subarray(0, PDF_SIGNATURE.length).equals(PDF_SIGNATURE)) {
-        if (LOGIN_PAGE.test(text(reply))) throw sessionExpired();
+        if (LOGIN_PAGE.test(text(reply))) throw sessionExpired('pantalla_ingreso');
         throw changed();
       }
       logPortalReply('ventana.php', viewer, 'visor_pdf');
@@ -116,11 +128,14 @@ class ExalabExtensionService {
       if (this.timer !== timer) return;
       try {
         await this.profile.withSession(transport => this.checkSession(transport));
+        logger.info('Exalab keep-alive resultado=activa');
       } catch (error) {
         if (expired(error)) {
+          logger.info(`Exalab keep-alive resultado=vencida motivo=${error.reason || 'caducidad_anterior'}`);
           if (this.timer === timer) this.stopKeepAlive();
           return;
         }
+        logger.info('Exalab keep-alive resultado=inconclusa');
       }
       if (this.timer === timer) {
         this.timer = null;

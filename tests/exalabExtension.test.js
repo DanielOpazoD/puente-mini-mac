@@ -32,8 +32,9 @@ const login = {
   userAgent: 'Synthetic Browser',
 };
 
-const upstream = (value, status = 200, contentType = 'text/html; charset=utf-8') => ({
-  status: () => status, ok: () => status === 200, headers: () => ({ 'content-type': contentType }),
+const upstream = (value, status = 200, contentType = 'text/html; charset=utf-8', location) => ({
+  status: () => status, ok: () => status === 200,
+  headers: () => ({ 'content-type': contentType, location }),
   body: async () => Buffer.from(value), dispose: async () => {},
 });
 const defaultReply = async url => {
@@ -139,9 +140,14 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
       `Exalab consulta.php http=200 bytes=${Buffer.byteLength(emptyList)} resultado=tabla_sin_filas`);
   });
 
-  test.each([[302, ''], [200, '<a href="pantallassmo.php">Acceso</a>'], [200, '<h1>Clave&Uacute;nica</h1>']])(
-    'una sesión expirada rechaza las consultas, también con HTTP %i del portal', async (status, html) => {
-      portal.mockImplementation(async () => upstream(html, status));
+  test.each([
+    [302, '', 'pantallassmo.php'],
+    [302, '', 'https://accounts.claveunica.gob.cl/accounts/login'],
+    [401, '', undefined],
+    [200, '<a href="pantallassmo.php">Acceso</a>', undefined],
+    [200, '<h1>Clave&Uacute;nica</h1>', undefined],
+  ])('una señal explícita de ingreso rechaza las consultas con HTTP %i del portal', async (status, html, location) => {
+      portal.mockImplementation(async () => upstream(html, status, undefined, location));
       const res = await call('health');
       expect(res.status).toBe(503);
       expect(await res.json()).toEqual({ ok: false, connected: true, sessionActive: false, code: 'EXALAB_SESSION_EXPIRED',
@@ -152,6 +158,22 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
       }
       expect(portal.mock.calls.every(([url]) => url === BASE + INDEX)).toBe(true);
     });
+
+  test.each([
+    [200, '', undefined],
+    [200, '<h1>Servicio de ClaveÚnica temporalmente no disponible</h1>', undefined],
+    [302, '', 'index.php?temporal=1'],
+    [403, '', undefined],
+  ])('la sesión se recupera con la misma cookie después de una respuesta HTTP %i inconclusa', async (status, html, location) => {
+    portal.mockResolvedValueOnce(upstream(html, status, undefined, location));
+    const inconclusive = await call('health');
+    expect(inconclusive.status).toBe(503);
+    expect(await inconclusive.json()).toMatchObject({ code: 'EXALAB_UNAVAILABLE' });
+    const active = await call('health');
+    expect(active.status).toBe(200);
+    expect(await active.json()).toMatchObject({ sessionActive: true });
+    expect(portal).toHaveBeenCalledTimes(2);
+  });
 
   test('reconoce al portal de inicio de sesión si la sesión vence después de comprobar index.php', async () => {
     portal.mockImplementation(url => url === BASE + INDEX ? defaultReply(url) : upstream('<h1>ClaveÚnica</h1>'));
@@ -275,11 +297,12 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
   });
 });
 
-test('consulta index.php cada cuatro minutos y detiene el temporizador al caducar', async () => {
+test('el keep-alive de cuatro minutos se recupera tras una indisponibilidad y se detiene al caducar', async () => {
   expect(KEEP_ALIVE_INTERVAL).toBe(240_000);
   jest.useFakeTimers();
-  const transport = jest.fn(async () => ({ status: 200, bytes: Buffer.from(authenticatedPage), contentType: 'text/html' }));
-  const hasRut = jest.fn(async () => true);
+  const reply = html => ({ status: 200, bytes: Buffer.from(html), contentType: 'text/html' });
+  const transport = jest.fn(async () => reply(authenticatedPage));
+  const hasRut = async html => html.includes('id="rut"');
   const service = new ExalabExtensionService({ profile: { withSession: operation => operation(transport) }, html: { hasRut } });
   try {
     await service.health();
@@ -287,12 +310,15 @@ test('consulta index.php cada cuatro minutos y detiene el temporizador al caduca
     expect(transport).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(1);
     expect(transport).toHaveBeenCalledTimes(2);
-    hasRut.mockResolvedValueOnce(false);
+    transport.mockResolvedValueOnce(reply(''));
+    await jest.advanceTimersByTimeAsync(2 * KEEP_ALIVE_INTERVAL);
+    expect(transport).toHaveBeenCalledTimes(4);
+    transport.mockResolvedValueOnce(reply('<h1>ClaveÚnica</h1>'));
     await jest.advanceTimersByTimeAsync(3 * KEEP_ALIVE_INTERVAL);
-    expect(transport.mock.calls).toEqual([[INDEX, undefined], [INDEX, undefined], [INDEX, undefined]]);
+    expect(transport.mock.calls).toEqual(Array.from({ length: 5 }, () => [INDEX, undefined]));
     await service.health();
     await jest.advanceTimersByTimeAsync(KEEP_ALIVE_INTERVAL);
-    expect(transport).toHaveBeenCalledTimes(5);
+    expect(transport).toHaveBeenCalledTimes(7);
   } finally {
     await service.close();
     jest.useRealTimers();
@@ -304,7 +330,7 @@ test('el login guardado arma el keep-alive al arrancar Express', async () => {
   const loginFile = path.join(temp, 'login.bin');
   await fs.writeFile(loginFile, 'synthetic');
   jest.useFakeTimers();
-  const transport = jest.fn(async () => ({ status: 302, bytes: Buffer.alloc(0), contentType: '' }));
+  const transport = jest.fn(async () => ({ status: 302, bytes: Buffer.alloc(0), contentType: '', loginRedirect: true }));
   const service = new ExalabExtensionService({ profile: { loginFile, withSession: operation => operation(transport) } });
   try {
     service.startKeepAlive();

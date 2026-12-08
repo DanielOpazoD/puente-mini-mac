@@ -24,7 +24,8 @@ Las rutas requieren `Authorization: Bearer <EXALAB_EXTENSION_TOKEN>`.
 Si aparece `EXALAB_SESSION_EXPIRED`, vuelve a `index.php` en el perfil de Exalab
 e inicia sesión manualmente. El puente comprueba esa página cada cuatro minutos
 mientras la sesión se mantiene activa. Al caducar se detiene el temporizador y
-un nuevo inicio manual lo vuelve a activar.
+un nuevo inicio manual lo vuelve a activar. Una comprobación inconclusa conserva
+la sesión y vuelve a intentarlo en el siguiente intervalo.
 La conexión con el portal usa HTTPS. Para los PDF, el puente valida cada origen
 contra la lista de orígenes admitidos y conserva los datos de la consulta en memoria.
 
