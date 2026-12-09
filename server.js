@@ -4,14 +4,16 @@ const config = require('./config/env');
 const logger = require('./utils/logger');
 const apiRoutes = require('./routes/api');
 const { createJobRoutes } = require('./routes/jobs');
+const { createExalabExtensionRoutes, getExalabExtensionService } = require('./routes/exalabExtension');
 
-const createApp = ({ getJobs, getExalab } = {}) => {
+const createApp = ({ getJobs, getExalab, getExalabExtension } = {}) => {
   const app = express();
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
     res.set('Cache-Control', 'no-store');
     next();
   });
+  app.use(createExalabExtensionRoutes(getExalabExtension));
   app.use((req, res, next) => {
     if (config.apiToken.length < 32) return res.status(503).json({ success: false, error: 'Servicio sin configurar.' });
     const expected = Buffer.from('Bearer ' + config.apiToken);
@@ -55,6 +57,9 @@ if (require.main === module) {
       try {
         // Acquire the unique listener before opening or recovering durable work.
         require('./services/laboratoryJobs').getLaboratoryJobs();
+        const exalab = getExalabExtensionService();
+        exalab.startKeepAlive();
+        server.once('close', () => exalab.close().catch(() => {}));
         logger.info('Servidor Syslab disponible en loopback.');
       } catch {
         logger.error('No se pudo abrir la cola privada de laboratorio. Conserva sus archivos y revisa el almacenamiento.');

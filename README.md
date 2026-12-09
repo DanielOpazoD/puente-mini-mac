@@ -1,9 +1,38 @@
-# Puente de laboratorio Syslab para HHR
+# Puente de laboratorio para HHR
 
-## Exalab SSMO por sesión personal
+## Exalab SSMO en Atenciones Previas
 
-El mismo servicio incorpora `/api/exalab` sin cambiar el contrato de Syslab. Todas
-sus rutas conservan el Bearer privado del puente. El gateway HHR autoriza Firebase
+El puente usa el mismo puerto y túnel HTTPS que Syslab. Configura una clave propia
+de al menos 32 caracteres en `EXALAB_EXTENSION_TOKEN`, en el `.env` local o en
+el entorno de Express. Recarga Express después de instalar el código.
+
+Desde el escritorio del Mac que ejecuta el puente, abre el navegador con
+`npm run exalab-login`. Entra manualmente con ClaveÚnica y completa cualquier
+verificación en pantalla. Cuando aparezca Consulta Exámenes, el script confirma
+que guardó la sesión. Puedes cerrar el navegador después de esa confirmación.
+El perfil tiene el guardado de contraseñas desactivado. Las cookies del portal,
+incluida `PHPSESSID` de sesión, se guardan cifradas en `.exalab-profile/`, con
+permisos 0600. Express lee el último inicio en cada operación y guarda las
+rotaciones de cookies devueltas por Exalab.
+
+Las rutas requieren `Authorization: Bearer <EXALAB_EXTENSION_TOKEN>`.
+
+- `GET /api/exalab/health` confirma el buscador autenticado y devuelve `sessionCheckedAt`.
+- `POST /api/exalab/session/sync` recibe `{cookies,userAgent}` (`PHPSESSID` y opcionalmente `cf_clearance` de `exalab.saludoriente.cl`) desde la extensión tras un inicio manual con ClaveÚnica, valida en vivo `#rut` en `index.php` antes de tocar disco, guarda la sesión cifrada (`0600`) y reactiva el keep-alive de cuatro minutos. Si la cookie enviada ya caducó responde `503` (`EXALAB_SESSION_EXPIRED`) sin sobrescribir una sesión activa previa.
+- `GET /api/exalab/exams?rut=<RUN-con-DV>` devuelve fecha, hora, laboratorio, exámenes, folio y origen.
+- `POST /api/exalab/pdf` recibe `{source,id,rut}` del listado y devuelve el PDF original, hasta 12 MiB.
+
+Si aparece `EXALAB_SESSION_EXPIRED`, vuelve a `index.php` en el perfil de Exalab
+e inicia sesión manualmente. El puente comprueba esa página cada cuatro minutos
+mientras la sesión se mantiene activa. Al caducar se detiene el temporizador y
+un nuevo inicio manual lo vuelve a activar. Una comprobación inconclusa conserva
+la sesión y vuelve a intentarlo en el siguiente intervalo.
+La conexión con el portal usa HTTPS. Para los PDF, el puente valida cada origen
+contra la lista de orígenes admitidos y conserva los datos de la consulta en memoria.
+
+## Exalab SSMO en HHR
+
+Las rutas de HHR usan el Bearer privado del puente. El gateway HHR autoriza Firebase
 y envía `X-HHR-Lab-Owner`, derivado del proyecto, UID y hospital verificados.
 
 - `POST /api/exalab/pair`: capacidad aleatoria de cinco minutos, un solo uso.
@@ -27,9 +56,10 @@ puente no obliga a reconectar. Cada diez minutos el puente comprueba las sesione
 uso para que Exalab no las venza por inactividad; esa comprobación no alarga el máximo
 de doce horas. Si Exalab cierra la sesión, el puente la descarta también del disco.
 Un archivo dañado o cifrado con otro token se ignora y el puente empieza sin sesiones.
-Desconectar borra la sesión de memoria y del disco. Las referencias de PDF vencen en 30 minutos y se
-invalidan al desconectar o sustituir la sesión. Las lecturas de un operador se
-serializan para evitar mezclar respuestas del generador de informes.
+Desconectar borra la sesión de memoria y del disco. Las referencias de PDF vencen en
+30 minutos y se invalidan al desconectar o sustituir la sesión. Las consultas, las
+descargas y los keep-alive de ambos flujos comparten un mutex para evitar que se
+mezclen las respuestas del generador de informes.
 
 Solo se visita `https://exalab.saludoriente.cl/web_ssmo/`, conservando TLS y
 rechazando redirecciones. Las URL internas de los centros son parámetros del
@@ -69,7 +99,7 @@ Requisitos: Node.js 22 o posterior, Git y ngrok instalado/autenticado con tu cue
 Primero comprueba que el Mac abre Syslab en la LAN. Usa una carpeta estable (no temporal):
 
 ```sh
-git clone https://github.com/DanielOpazoD/API-laboratorioHHR.git "$HOME/HHR-laboratorio"
+git clone https://github.com/DanielOpazoD/puente-mini-mac.git "$HOME/HHR-laboratorio"
 cd "$HOME/HHR-laboratorio"
 npm ci
 npx playwright install chromium

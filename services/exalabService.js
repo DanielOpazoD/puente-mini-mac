@@ -4,6 +4,7 @@ const nodePath = require('node:path');
 const { PDFParse } = require('pdf-parse');
 const config = require('../config/env');
 const { BASE, ExalabError, ExalabHtml, exalabUserName, normalizeRut, validDate, validateSource, changed, expired } = require('./exalabHtml');
+const { withExalabLock } = require('./exalabPortal');
 const PREFIX = 'hhr-exalab://report/';
 const MAX_PDF = 4 * 1024 * 1024;
 const SESSION_TTL = 60 * 60_000;
@@ -53,7 +54,7 @@ const normalizeSession = input => {
     cookies.set(cookie.name, cookie.value);
   }
   if (!cookies.has('PHPSESSID')) throw expired();
-  return { cookies, userAgent: input.userAgent, id: randomBytes(24).toString('base64url'), created: Date.now(), touched: Date.now(), pending: Promise.resolve() };
+  return { cookies, userAgent: input.userAgent, id: randomBytes(24).toString('base64url'), created: Date.now(), touched: Date.now() };
 };
 
 class ExalabService {
@@ -155,7 +156,8 @@ class ExalabService {
       throw new ExalabError('OWNER_MISMATCH', 'Esta sesión de Exalab se autorizó para otra cuenta HHR. Conéctala de nuevo desde HHR.', 403);
     }
     const session = normalizeSession(input);
-    const exalabUser = exalabUserFingerprint(exalabUserName(await this.preflight(session)));
+    const html = await withExalabLock(() => this.preflight(session));
+    const exalabUser = exalabUserFingerprint(exalabUserName(html));
     // A silent reconnection also names the Exalab user who consented: on a shared PC, another person's
     // Exalab login must not be bound to this HHR account. An unrecognizable page fails closed.
     if (expectedExalabUser !== undefined && (!exalabUser || expectedExalabUser !== exalabUser)) {
@@ -184,7 +186,7 @@ class ExalabService {
   }
   async withSession(owner, operation) {
     const session = this.session(owner);
-    const run = session.pending.then(async () => {
+    return withExalabLock(async () => {
       if (this.session(owner) !== session) throw expired();
       try {
         const result = await operation(session);
@@ -200,8 +202,6 @@ class ExalabService {
         if (session.dirty) { session.dirty = false; this.persist(); }
       }
     });
-    session.pending = run.catch(() => {});
-    return run;
   }
   async request(session, path, data, pdf = false) {
     const url = new URL(path, BASE);

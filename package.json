@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "check:syslab": "node scripts/check-syslab-operability.js",
+    "exalab-login": "node scripts/exalab-login.js",
     "tunnel:ngrok": "node scripts/start-tunnel.js",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
     "configure:mac": "bash scripts/configure-mac.sh",
