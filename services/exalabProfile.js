@@ -96,15 +96,42 @@ class ExalabProfile {
     return key;
   }
 
-  // Only the interactive browser writes the login snapshot. Express writes a separate
-  // update tagged with its generation, so a slow response cannot undo a newer login.
+  // Interactive browser login and verified extension session sync write the login snapshot.
+  // Express writes a separate update tagged with its generation, so a slow response cannot undo a newer login.
   async saveLogin({ cookies, userAgent }) {
     const scoped = portalCookies(cookies);
     if (!hasSession(scoped)) throw sessionExpired();
-    if (typeof userAgent !== 'string' || !userAgent || /[\r\n]/.test(userAgent)) throw unavailable();
+    if (typeof userAgent !== 'string' || !userAgent || userAgent.length > 1024 || /[\r\n]/.test(userAgent)) {
+      throw unavailable();
+    }
     await this.prepareDirectory();
     const login = { generation: randomBytes(16).toString('hex'), userAgent, cookies: scoped };
     await writeRecord(this.loginFile, await this.readKey(true), login);
+  }
+
+  // Validates a candidate session against Exalab before touching disk so an expired
+  // or invalid sync payload never overwrites an existing active session.
+  async verifyAndSaveLogin({ cookies, userAgent }, verify) {
+    const scoped = portalCookies(cookies);
+    if (!hasSession(scoped)) throw sessionExpired('cookie_ausente');
+    if (typeof userAgent !== 'string' || !userAgent || userAgent.length > 1024 || /[\r\n]/.test(userAgent)) {
+      throw unavailable();
+    }
+    let context;
+    try {
+      context = await this.createContext({ userAgent, storageState: { cookies: scoped, origins: [] } });
+    } catch (error) {
+      if (error instanceof ExalabError) throw error;
+      throw unavailable();
+    }
+    try {
+      const result = await verify((target, form) => requestPortal(context, target, form));
+      const refreshed = portalCookies((await context.storageState()).cookies);
+      await this.saveLogin({ cookies: hasSession(refreshed) ? refreshed : scoped, userAgent });
+      return result;
+    } finally {
+      await context.dispose().catch(() => {});
+    }
   }
 
   async withSession(operation) {

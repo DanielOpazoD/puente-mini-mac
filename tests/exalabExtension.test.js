@@ -78,9 +78,11 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
   });
   const download = (body = study) => call('pdf', { method: 'POST',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const syncSession = body => call('session/sync', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
-  test('la clave de Exalab protege las tres rutas e impide usar la de Syslab', async () => {
-    for (const [url, method] of [['health', 'GET'], ['exams', 'GET'], ['pdf', 'POST']]) {
+  test('la clave de Exalab protege las cuatro rutas e impide usar la de Syslab', async () => {
+    for (const [url, method] of [['health', 'GET'], ['session/sync', 'POST'], ['exams', 'GET'], ['pdf', 'POST']]) {
       for (const authorization of ['', 'Bearer ' + legacyToken, 'Bearer ' + token.slice(0, -1) + 'x']) {
         const res = await call(url, { method, headers: { Authorization: authorization } });
         expect(res.status).toBe(401);
@@ -88,6 +90,7 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
       }
     }
     expect((await call('session')).status).toBe(401);
+    expect((await call('session/sync')).status).toBe(401);
     expect((await call('pdf')).status).toBe(401);
     expect((await call('health', { method: 'HEAD' })).status).toBe(401);
     const syslab = await fetch(origin + '/live', { headers: { Authorization: 'Bearer ' + token } });
@@ -104,6 +107,91 @@ describe('rutas Exalab de la extensión con sesión persistente', () => {
     expect(await res.json()).toEqual({ ok: true, connected: true, sessionActive: true, service: 'EXALAB Bridge',
       version: '1.0.0', sessionCheckedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT.*Z$/) });
     expect(portal.mock.calls.map(([url]) => url)).toEqual([BASE + INDEX]);
+  });
+
+  test('session/sync valida las cookies de la extensión, cifra login.bin y recupera una sesión vencida', async () => {
+    const info = jest.spyOn(logger, 'info').mockReturnValue(logger);
+    portal.mockResolvedValueOnce(upstream('<h1>ClaveÚnica</h1>'));
+    expect((await call('health')).status).toBe(503);
+    portal.mockClear();
+
+    const syncedCookieValue = 'synthetic-synced-session-token-987654';
+    const res = await syncSession({
+      cookies: [
+        { name: 'PHPSESSID', value: syncedCookieValue, domain: 'exalab.saludoriente.cl' },
+        { name: 'cf_clearance', value: 'synthetic-cf-token', domain: '.exalab.saludoriente.cl' },
+      ],
+      userAgent: '',
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.json()).toEqual({
+      ok: true, connected: true, sessionActive: true, service: 'EXALAB Bridge',
+      version: '1.0.0', sessionCheckedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT.*Z$/),
+    });
+    expect(portal.mock.calls.map(([url]) => url)).toEqual([BASE + INDEX]);
+    expect(info).toHaveBeenCalledWith('Exalab session/sync resultado=activa');
+    expect(info.mock.calls.flat().join(' ')).not.toContain(syncedCookieValue);
+
+    const rawLogin = await fs.readFile(profile.loginFile);
+    expect((await fs.stat(profile.loginFile)).mode & 0o777).toBe(0o600);
+    expect(rawLogin.includes(Buffer.from(syncedCookieValue))).toBe(false);
+
+    const healthy = await call('health');
+    expect(healthy.status).toBe(200);
+    expect(await healthy.json()).toMatchObject({ ok: true, connected: true, sessionActive: true });
+    const examsRes = await call('exams?rut=' + rut);
+    expect(examsRes.status).toBe(200);
+  });
+
+  test('session/sync vencida responde 503 EXALAB_SESSION_EXPIRED sin sobrescribir una sesión activa previa', async () => {
+    expect((await call('health')).status).toBe(200);
+    portal.mockResolvedValueOnce(upstream('<h1>ClaveÚnica</h1>'));
+
+    const res = await syncSession({
+      cookies: [{ name: 'PHPSESSID', value: 'synthetic-expired-sync', domain: 'exalab.saludoriente.cl' }],
+      userAgent: 'Synthetic Chrome',
+    });
+    expect(res.status).toBe(503);
+    const bodyText = await res.text();
+    expect(bodyText).not.toContain('synthetic-expired-sync');
+    expect(JSON.parse(bodyText)).toEqual({
+      ok: false, connected: true, sessionActive: false,
+      code: 'EXALAB_SESSION_EXPIRED', error: expect.any(String),
+    });
+
+    const stillHealthy = await call('health');
+    expect(stillHealthy.status).toBe(200);
+    expect(await stillHealthy.json()).toMatchObject({ ok: true, connected: true, sessionActive: true });
+  });
+
+  test('session/sync rechaza payloads inválidos o dominios ajenos sin consultar Exalab ni exponer valores', async () => {
+    const secretValue = 'synthetic-secret-cookie-value-0001';
+    for (const payload of [
+      {},
+      { cookies: [] },
+      { cookies: [{ name: 'cf_clearance', value: secretValue, domain: 'exalab.saludoriente.cl' }] },
+      { cookies: [{ name: 'PHPSESSID', value: secretValue, domain: 'accounts.claveunica.gob.cl' }] },
+      { cookies: [{ name: 'PHPSESSID', value: secretValue, domain: 'saludoriente.cl' }] },
+      { cookies: [{ name: 'PHPSESSID', value: secretValue + '; evil=1', domain: 'exalab.saludoriente.cl' }] },
+      { cookies: [
+        { name: 'PHPSESSID', value: secretValue, domain: 'exalab.saludoriente.cl' },
+        { name: 'PHPSESSID', value: 'duplicate', domain: 'exalab.saludoriente.cl' },
+      ] },
+      { cookies: [
+        { name: 'PHPSESSID', value: secretValue, domain: 'exalab.saludoriente.cl' },
+        { name: 'other_cookie', value: 'x', domain: 'exalab.saludoriente.cl' },
+      ] },
+      { cookies: [{ name: 'PHPSESSID', value: secretValue, domain: 'exalab.saludoriente.cl' }], userAgent: 'Bad\r\nUA' },
+      { cookies: [{ name: 'PHPSESSID', value: secretValue, domain: 'exalab.saludoriente.cl', expires: 1 }] },
+    ]) {
+      const res = await syncSession(payload);
+      expect(res.status).toBe(400);
+      const raw = await res.text();
+      expect(raw).not.toContain(secretValue);
+      expect(JSON.parse(raw)).toMatchObject({ ok: false, code: 'EXALAB_INVALID_REQUEST' });
+    }
+    expect(portal).not.toHaveBeenCalled();
   });
 
   test('valida DV, envía el formulario indicado y devuelve solo los campos del contrato', async () => {

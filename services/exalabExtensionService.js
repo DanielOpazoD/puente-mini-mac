@@ -9,6 +9,61 @@ const {
 
 const KEEP_ALIVE_INTERVAL = 4 * 60_000;
 const PDF_SIGNATURE = Buffer.from('%PDF-');
+const DEFAULT_SYNC_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const SYNC_COOKIE_NAMES = new Set(['PHPSESSID', 'cf_clearance']);
+const PORTAL_HOST = new URL(BASE).hostname;
+const PORTAL_PARENT_DOMAIN = PORTAL_HOST.slice(PORTAL_HOST.indexOf('.') + 1);
+const invalidSyncRequest = () => new ExalabError(
+  'EXALAB_INVALID_REQUEST',
+  'Las cookies o el formato de la sesión de Exalab no son válidos.',
+  400,
+);
+const normalizeSyncPayload = input => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalidSyncRequest();
+  if (!Array.isArray(input.cookies) || input.cookies.length < 1 || input.cookies.length > 2) throw invalidSyncRequest();
+  let userAgent = DEFAULT_SYNC_USER_AGENT;
+  if (input.userAgent !== undefined && input.userAgent !== '') {
+    if (typeof input.userAgent !== 'string' || input.userAgent.length > 1024 || /[\r\n]/.test(input.userAgent)) {
+      throw invalidSyncRequest();
+    }
+    userAgent = input.userAgent.trim() || DEFAULT_SYNC_USER_AGENT;
+  }
+  const seen = new Set();
+  const cookies = [];
+  for (const item of input.cookies) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw invalidSyncRequest();
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    const value = typeof item.value === 'string' ? item.value.trim() : '';
+    const rawDomain = typeof item.domain === 'string' ? item.domain.trim().toLowerCase().replace(/^\./, '') : '';
+    const allowedDomains = name === 'cf_clearance' ? [PORTAL_HOST, PORTAL_PARENT_DOMAIN] : [PORTAL_HOST];
+    if (!SYNC_COOKIE_NAMES.has(name) || seen.has(name) || !allowedDomains.includes(rawDomain)) {
+      throw invalidSyncRequest();
+    }
+    if (!value || value.length > 8192 || /[\r\n;]/.test(value)) throw invalidSyncRequest();
+    let cookiePath = '/';
+    if (item.path !== undefined) {
+      if (typeof item.path !== 'string' || !item.path.startsWith('/') || /[\r\n;]/.test(item.path)) {
+        throw invalidSyncRequest();
+      }
+      cookiePath = item.path;
+    }
+    let expires = -1;
+    if (item.expires !== undefined && item.expires !== -1) {
+      if (typeof item.expires !== 'number' || !Number.isFinite(item.expires) || item.expires <= Date.now() / 1000) {
+        throw invalidSyncRequest();
+      }
+      expires = item.expires;
+    }
+    seen.add(name);
+    cookies.push({
+      name, value, domain: rawDomain, path: cookiePath, expires,
+      httpOnly: name === 'PHPSESSID', secure: true, sameSite: 'Lax',
+    });
+  }
+  if (!seen.has('PHPSESSID')) throw invalidSyncRequest();
+  return { cookies, userAgent };
+};
 const LOGIN_PAGE = /pantallassmo\.php|accounts\.claveunica\.gob\.cl\/(?:accounts\/login|openid\/authorize)|iniciar\s+sesi[oó]n\s+con\s+clave\s*(?:ú|u|&uacute;|&#250;|&#xfa;)nica|>\s*clave\s*(?:ú|u|&uacute;|&#250;|&#xfa;)nica\s*</i;
 const expired = error => error.code === 'EXALAB_SESSION_EXPIRED';
 const text = ({ bytes, contentType }) => bytes.toString(/charset\s*=\s*['"]?(?:iso-8859-1|latin-1|windows-1252)/i.test(contentType)
@@ -74,6 +129,38 @@ class ExalabExtensionService {
     return this.withSession((_transport, sessionCheckedAt) => ({
       ok: true, connected: true, sessionActive: true, service: 'EXALAB Bridge', version: '1.0.0', sessionCheckedAt,
     }));
+  }
+
+  syncSession(input) {
+    const candidate = normalizeSyncPayload(input);
+    return withExalabLock(async () => {
+      try {
+        const sessionCheckedAt = await this.profile.verifyAndSaveLogin(
+          candidate,
+          transport => this.checkSession(transport),
+        );
+        this.stopKeepAlive();
+        this.armKeepAlive();
+        logger.info('Exalab session/sync resultado=activa');
+        return {
+          ok: true, connected: true, sessionActive: true,
+          service: 'EXALAB Bridge', version: '1.0.0', sessionCheckedAt,
+        };
+      } catch (error) {
+        if (expired(error)) {
+          logger.info(`Exalab session/sync resultado=vencida motivo=${error.reason || 'pantalla_ingreso'}`);
+          throw Object.assign(
+            new ExalabError(
+              'EXALAB_SESSION_EXPIRED',
+              'La sesión de Exalab enviada ya caducó. Inicia sesión con ClaveÚnica e intenta nuevamente.',
+              503,
+            ),
+            { reason: error.reason },
+          );
+        }
+        throw error;
+      }
+    });
   }
 
   async exams(input) {

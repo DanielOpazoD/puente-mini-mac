@@ -25,7 +25,7 @@ const createExalabExtensionRoutes = (getService = getExalabExtensionService) => 
       } catch (error) {
         const known = error instanceof ExalabError;
         const code = known ? (error.code.startsWith('EXALAB_') ? error.code : 'EXALAB_' + error.code) : 'EXALAB_UNAVAILABLE';
-        const fields = path.endsWith('/health') && (known && error.status === 503 || !known)
+        const fields = (path.endsWith('/health') || path.endsWith('/session/sync')) && (known && error.status === 503 || !known)
           ? { connected: code === 'EXALAB_SESSION_EXPIRED', sessionActive: false } : {};
         res.status(known ? error.status : 503).json({ ok: false, ...fields, code,
           error: known ? error.message : 'No se pudo completar la consulta de Exalab.' });
@@ -34,6 +34,8 @@ const createExalabExtensionRoutes = (getService = getExalabExtensionService) => 
   };
 
   register('GET', '/api/exalab/health', async (svc, _req, res) => res.json(await svc.health()));
+  register('POST', '/api/exalab/session/sync', async (svc, req, res) =>
+    res.json(await svc.syncSession(req.body)), [express.json({ limit: '16kb' })]);
   register('GET', '/api/exalab/exams', async (svc, req, res) => res.json(await svc.exams(req.query.rut)));
   register('POST', '/api/exalab/pdf', async (svc, req, res) => {
     const pdf = await svc.pdf(req.body);

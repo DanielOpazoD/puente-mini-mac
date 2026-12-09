@@ -18,6 +18,7 @@ rotaciones de cookies devueltas por Exalab.
 Las rutas requieren `Authorization: Bearer <EXALAB_EXTENSION_TOKEN>`.
 
 - `GET /api/exalab/health` confirma el buscador autenticado y devuelve `sessionCheckedAt`.
+- `POST /api/exalab/session/sync` recibe `{cookies,userAgent}` (`PHPSESSID` y opcionalmente `cf_clearance` de `exalab.saludoriente.cl`) desde la extensión tras un inicio manual con ClaveÚnica, valida en vivo `#rut` en `index.php` antes de tocar disco, guarda la sesión cifrada (`0600`) y reactiva el keep-alive de cuatro minutos. Si la cookie enviada ya caducó responde `503` (`EXALAB_SESSION_EXPIRED`) sin sobrescribir una sesión activa previa.
 - `GET /api/exalab/exams?rut=<RUN-con-DV>` devuelve fecha, hora, laboratorio, exámenes, folio y origen.
 - `POST /api/exalab/pdf` recibe `{source,id,rut}` del listado y devuelve el PDF original, hasta 12 MiB.
 
